@@ -1,0 +1,955 @@
+⽂件 ⽤途
+gemm_complex.cpp
+复数 GEMM benchmark，通过运⾏参数选择 shape、order 和
+kernel
+riscv_minor_l1d.py 已经搭好的 RISC-V MinorCPU 配置⽂件
+extract_stats.py 从 gem5 stats.txt 中提取关键统计
+LAB_INSTRUCTIONS.md 简版实验步骤
+实验三报告提交模板.doc 实验报告提交模板
+第三次实验：RISC-V 复数指令扩展与
+GEMM 性能实验⼿册
+本⽂档是本次实验的完整操作说明。你需要按照本⽂档修改 RISC-V decoder、编写测试程序、编译
+RISC-V benchmark、运⾏ gem5，并从 stats.txt 中提取实验结果。本实验不依赖
+run_sweeps.py ，所有实验点都通过⼿动输⼊ gem5 命令完成。
+1. 实验前提
+1.1 本实验要完成什么
+本次实验分为三部分：
+1. RISC-V 复数指令扩展：在 gem5 RISC-V decoder 中加⼊复数加法和复数乘法指令，并在 C 语⾔
+中⽤内嵌汇编调⽤。
+2. Cache 结构与 GEMM 性能：改变 L1D Cache 容量、set 数，并对⽐ mnk 、 mkn 、 kmn 三种
+GEMM loop order。
+3. AI 处理器 Roofline 与⽚上缓存配平：以 Ascend 910B4 为例，理解 L2 带宽、Cube 算⼒、tile 
+尺⼨以及⼤模型 Prefill/Decode 的性能差异。
+本实验使⽤ RISC-V MinorCPU 和 SE mode。程序会被编译成 RISC-V Linux 静态链接⼆进制，由
+gem5 syscall emulation 模式直接运⾏，不启动完整操作系统。
+1.2 实验⽂件
+实验⽂件夹位于：
+你需要使⽤以下⽂件：
+<gem5根⽬录>/configs/complex_gemm_lab/
+设计选择 原因
+RISC-V ISA 便于展示开放指令编码和 custom opcode
+MinorCPU 顺序流⽔线更容易观察 Cache miss 带来的停顿
+SE mode 不启动 Linux，减少 OS 噪声，实验更可控
+只保留⼀级 Cache 让 DCache miss 直接反映到 CPU 等待时间上，实验结果更明显
+不加⼊ L2 Cache
+L2 会引⼊容量、相联度、带宽、延迟、替换策略等额外变量，很难把结
+果归因到 L1D
+分离 ICache 和
+DCache
+防⽌取指流量污染数据 Cache，让 GEMM 的数据访存成为主要观察对
+象
+固定 ICache 和内存
+系统 避免⼀次实验中变量过多，所有对照主要只改变 L1D
+RISC-V static benchmark SEWorkload MinorCPU
+L1 ICache
+固定配置
+L1 DCache
+实验变量: size / assoc / set
+SystemXBar DDR3 Memory
+本实验不使⽤ run_sweeps.py 。如果⽬录中存在该脚本，也不要把它作为实验⼊⼝。
+1.3 为什么这样搭建 riscv_minor_l1d.py
+本实验的核⼼变量是 DCache 和 GEMM 访问模式，因此处理器配置故意保持简单：
+本实验使⽤的处理器结构如下：
+这⾥不是要搭建⼀个真实⾼性能 CPU，⽽是搭建⼀个可解释的实验平台。只保留 L1I/L1D 后，
+DCache 的容量、set 数和访问模式⼀变， simTicks 、miss rate、replacement 数就会有明显变
+化。若再加⼊ L2，L1 miss 可能被 L2 命中吸收，你看到的总时间变化会变⼩，⽽且需要同时解释 L1 
+miss、L2 hit、L2 miss 和内存延迟，实验变量会过多。
+ICache 与 DCache 分离也很关键。GEMM benchmark 的⽬标是观察 A/B/C 数据访问，如果指令读
+取和数据读取共⽤同⼀个⼀级 Cache，循环体取指也会参与替换，结果就不再是纯粹的数据局部性实
+验。固定 ICache 后，取指侧基本稳定，实验⼆的性能变化主要来⾃ DCache。
+2. 实验⼀：RISC-V 复数指令扩展
+2.1 预实现的复数操作
+本实验把复数加法和复数乘法当成 ISA 直接⽀持的“原⽣复数操作”。程序层⾯仍然⽤⼀个 32 bit ⽆符
+bit 范围 含义 类型
+bits[15:0] real，实部 int16_t
+bits[31:16] imag，虚部 int16_t
+指令 输⼊ 输出 语义
+cadd16
+(ar + ai*i), (br
++ bi*i)
+32 bit packed
+complex (ar + br) + (ai + bi) * i
+cmul16
+(ar + ai*i), (br
++ bi*i)
+32 bit packed
+complex
+(ar*br - ai*bi) + (ar*bi +
+ai*br) * i
+格式 典型⽤途 关键字段
+R-
+type
+寄存器-寄存器算术逻
+辑 funct7, rs2, rs1, funct3, rd, opcode
+I-type ⽴即数运算、load、
+jalr imm[11:0], rs1, funct3, rd, opcode
+S-type store imm[11:5], rs2, rs1, funct3, imm[4:0], opcode
+B-
+type
+branch 分散编码的 branch offset、 rs1, rs2, funct3,
+opcode
+U-
+type
+lui、auipc imm[31:12], rd, opcode
+J-type jal 分散编码的 jump offset、 rd, opcode
+本实验把复数加法和复数乘法当成 ISA 直接⽀持的“原⽣复数操作”。程序层⾯仍然⽤⼀个 32 bit ⽆符
+号整数保存复数：
+打包⽅式：
+⽀持两条复数指令：
+加法和乘法的结果低 16 bit、⾼ 16 bit 都按 int16_t 截断。这样软件版本和⾃定义指令版本的语义
+完全⼀致。
+2.2 RISC-V 指令集编码
+RISC-V 基础 32 bit 指令主要有 6 种常⽤格式：
+uint32_t value = (uint16_t(imag) << 16) | uint16_t(real)
+J-type jal 分散编码的 jump offset、 rd, opcode
+bit 范围 字段 本实验⽤途
+[31:25] funct7 区分 cadd16 和 cmul16
+[24:20] rs2 第⼆个复数操作数
+[19:15] rs1 第⼀个复数操作数
+[14:12] funct3 继续细分 custom 指令
+[11:7] rd 结果寄存器
+[6:0] opcode 指令⼤类
+名称 opcode ⼆
+进制
+opcode ⼗
+六进制 说明
+custom-
+0
+0001011 0x0b ⽤户⾃定义
+custom-
+1
+0101011 0x2b ⽤户⾃定义，本实验使⽤
+custom-
+2
+1011011 0x5b ⽤户⾃定义
+custom-
+3
+1111011 0x7b
+⽤户⾃定义，但本仓库中容易和 gem5 pseudo
+instruction 冲突
+指令 opcode funct3 funct7
+复数加法和乘法都选择 R-type，因为它们都是两个源寄存器、⼀个⽬的寄存器：
+RISC-V 预留了 custom opcode 空间，适合教学中加⼊⾃定义指令：
+本实验使⽤：
+指令 opcode funct3 funct7
+cadd16 0x2b 6 6
+cmul16 0x2b 6 7
+build/RISCV/gem5.opt
+src/arch/riscv/isa/decoder.isa
+RISC-V registers / PC / CSR
+⽬标程序机器码
+RISC-V / ARM / X86
+ISA-specific decoder
+StaticInst
+已解码指令对象
+CPU model
+Minor / O3 / TimingSimple
+执⾏语义
+读写寄存器和内存
+inst[1:0] gem5 中的 QUADRANT 含义
+00 0x0 16-bit compressed 指令的⼀类
+01 0x1 16-bit compressed 指令的⼀类
+10 0x2 16-bit compressed 指令的⼀类
+11 0x3 标准 32-bit 指令
+2.3 gem5 如何仿真不同 ISA
+gem5 不是把所有 ISA 写成同⼀套 decoder。不同 ISA 会有⾃⼰的 decoder、寄存器语义、系统调⽤
+ABI 和反汇编⽀持，CPU 模型则尽量复⽤。
+decoder.isa 的核⼼是⼀个逐级 decode tree。RISC-V 指令的最低 2 bit 不是普通 opcode 字段的⼀
+部分，⽽是指令⻓度/象限标记：
+所以 gem5 先写成：
+decode QUADRANT default Unknown::unknown() {
+ 0x0: decode COPCODE { ... compressed ... }
+ 0x1: decode COPCODE { ... compressed ... }
+ 0x2: decode COPCODE { ... compressed ... }
+ 0x3: decode OPCODE5 { ... 32-bit instructions ... }
+代码⽚段 含义
+0x0a: decode FUNCT3
+选中 custom-1 opcode 的⾼ 5 bit 后，再检查 R-type 的
+funct3
+format ROp 告诉 gem5 这⾥⽣成 R-type register-register 指令模板
+0x6: decode FUNCT7
+本实验把 funct3=6 分配给复数运算，再⽤ funct7 区
+分加法和乘法
+0x06: cadd16({{ ... }}) 当 funct7=6 时⽣成名为 cadd16 的指令
+0x07: cmul16({{ ... }}, 当 funct7=7 时⽣成名为 cmul16 的指令，并标记为乘
+法类操作
+我们要加的是普通 32-bit R-type 指令，因此必须进⼊：
+这⾥的 OPCODE5 是完整 7 bit opcode 去掉最低 2 bit 后的⾼ 5 bit：
+本实验使⽤ custom-1 opcode：
+因此扩展位置是 0x3: decode OPCODE5 下⾯的 0x0a ：
+其中每⼀层的含义如下：
+ 0x3: decode OPCODE5 { ... 32-bit instructions ... }
+}
+0x3: decode OPCODE5
+OPCODE5 = opcode[6:2]
+opcode = 0x2b = binary 0101011
+opcode[1:0] = 11 -> QUADRANT = 0x3
+opcode[6:2] = 01010 -> OPCODE5 = 0x0a
+0x3: decode OPCODE5 {
+ ...
+ 0x0a: decode FUNCT3 {
+ 0x6: decode FUNCT7 {
+ 0x06: cadd16({{ ... }});
+ 0x07: cmul16({{ ... }});
+ }
+ }
+}
+IntMultOp) 法类操作
+{{ ... }}
+双⼤括号中的内容会被 gem5 ISA parser 嵌⼊⽣成的
+C++ 执⾏函数
+变量 含义
+Rs1_uw 源寄存器 rs1 的低 32 bit，⽆符号视图
+Rs2_uw 源寄存器 rs2 的低 32 bit，⽆符号视图
+Rd ⽬的寄存器写回值
+IntMultOp gem5 的操作类别标记，让 CPU 模型按整数乘法类指令处理
+执⾏体中会⽤到这些变量：
+你需要在 src/arch/riscv/isa/decoder.isa 的 0x3: decode OPCODE5 { ... } 内加⼊以下完
+整代码。把它插在现有 0x0b: decode FUNCT3 之前：
+0x0a: decode FUNCT3 {
+format ROp {
+0x6: decode FUNCT7 {
+0x06: cadd16({{
+int16_t ar = static_cast<int16_t>(Rs1_uw & 0xffff);
+int16_t ai = static_cast<int16_t>(Rs1_uw >> 16);
+int16_t br = static_cast<int16_t>(Rs2_uw & 0xffff);
+int16_t bi = static_cast<int16_t>(Rs2_uw >> 16);
+uint32_t real =
+static_cast<uint16_t>(ar + br);
+uint32_t imag =
+static_cast<uint16_t>(ai + bi);
+Rd = (imag << 16) | real;
+ }});
+0x07: cmul16({{
+int16_t ar = static_cast<int16_t>(Rs1_uw & 0xffff);
+int16_t ai = static_cast<int16_t>(Rs1_uw >> 16);
+int16_t br = static_cast<int16_t>(Rs2_uw & 0xffff);
+int16_t bi = static_cast<int16_t>(Rs2_uw >> 16);
+int32_t real = ar * br - ai * bi;
+int32_t imag = ar * bi + ai * br;
+uint32_t real_bits =
+static_cast<uint16_t>(real);
+uint32_t imag_bits =
+static_cast<uint16_t>(imag);
+Rd = (imag_bits << 16) | real_bits;
+ }}, IntMultOp);
+⽚段 含义
+.insn r ⽣成⼀条 R-type 指令
+0x2b, 6, 6 opcode=0x2b, funct3=6, funct7=6
+%0 输出操作数，对应 rd
+%1, %2 输⼊操作数，对应 rs1, rs2
+"=r"(res) 输出放在通⽤寄存器中
+"r"(a), "r"(b) 输⼊来⾃通⽤寄存器
+volatile 防⽌编译器删除或随意移动这条汇编
+修改 decoder.isa 后，需要重新编译 RISC-V 版本 gem5。ISA 描述变了， build/RISCV/gem5.opt
+必须重新⽣成。
+2.4 在 C 语⾔中嵌⼊ RISC-V 汇编
+GCC 提供 .insn ，可以直接发出⼀条 R-type 指令：
+这些字段的含义如下：
+乘法只需要把最后⼀个 funct7 改成 7 ：
+ }}, IntMultOp);
+ }
+ }
+ }
+static inline uint32_t cadd16(uint32_t a, uint32_t b)
+{
+uint32_t res;
+asm volatile(".insn r 0x2b, 6, 6, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+return res;
+}
+先写⼀个最⼩测试函数，确认 .insn 能正确发出⾃定义指令：
+验证思路：给定 a=1+2i 、 b=3+4i ， cadd16(a,b) 应得到 4+6i ， cmul16(a,b) 应得到
+-5+10i 。 gemm_complex.cpp 中的软件版本和 custom 版本使⽤同⼀套复数语义。
+2.5 为什么需要交叉编译器
+实验机器通常是 x86 Ubuntu，但 gem5 中运⾏的是 RISC-V 程序。宿主机的 gcc 会⽣成 x86 机器
+码，不能在 RISC-V gem5 中执⾏。所以需要 RISC-V 交叉编译器。
+本实验统⼀使⽤带 libc 的 RISC-V Linux 交叉编译器。测试程序和 GEMM 程序都会使⽤普通的
+main(argc, argv) ，也会使⽤ stdio.h 输出结果，因此安装：
+后续编译命令都使⽤ riscv64-linux-gnu-gcc ，并⽤ -static ⽣成静态链接程序，⽅便 gem5 
+syscall emulation 模式直接运⾏。
+asm volatile(".insn r 0x2b, 6, 7, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+static inline uint32_t pack_complex(int16_t real, int16_t imag)
+{
+return (uint32_t)(uint16_t)real | ((uint32_t)(uint16_t)imag << 16);
+}
+static inline uint32_t cadd16(uint32_t a, uint32_t b)
+{
+uint32_t res;
+asm volatile(".insn r 0x2b, 6, 6, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+return res;
+}
+static inline uint32_t cmul16(uint32_t a, uint32_t b)
+{
+uint32_t res;
+asm volatile(".insn r 0x2b, 6, 7, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+return res;
+}
+sudo apt install gcc-riscv64-linux-gnu
+syscall emulation 模式直接运⾏。
+2.6 实验⼀操作步骤
+实验⼀只做功能验证：写⼀个很⼩的 complex_inst_test.c ，⽤ stdio.h 打印⼀次复数加法和乘
+法的结果，确认⾃定义指令可以正常执⾏。
+2.6.1 编写最⼩复数指令测试程序
+这个测试程序不做性能测试，只检查⼀组复数加法和乘法。是否使⽤⾃定义指令由运⾏参数决定：
+新建⽂件：
+把下⾯代码完整写⼊ configs/complex_gemm_lab/complex_inst_test.c ：
+software: 使⽤ C 语⾔软件复数运算
+custom: 使⽤ .insn 发出 RISC-V ⾃定义复数指令
+mkdir -p configs/complex_gemm_lab/bin
+touch configs/complex_gemm_lab/complex_inst_test.c
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct {
+int16_t real;
+int16_t imag;
+} Complex16;
+static uint32_t
+pack_complex(int16_t real, int16_t imag)
+{
+return (uint32_t)(uint16_t)real | ((uint32_t)(uint16_t)imag << 16);
+}
+static Complex16
+unpack_complex(uint32_t value)
+{
+Complex16 out;
+out.real = (int16_t)(value & 0xffff);
+out.imag = (int16_t)(value >> 16);
+return out;
+}
+static uint32_t
+software_complex_add(uint32_t a, uint32_t b)
+software_complex_add(uint32_t a, uint32_t b)
+{
+Complex16 x = unpack_complex(a);
+Complex16 y = unpack_complex(b);
+return pack_complex((int16_t)(x.real + y.real),
+ (int16_t)(x.imag + y.imag));
+}
+static uint32_t
+software_complex_mul(uint32_t a, uint32_t b)
+{
+Complex16 x = unpack_complex(a);
+Complex16 y = unpack_complex(b);
+int32_t real = (int32_t)x.real * y.real - (int32_t)x.imag * y.imag;
+int32_t imag = (int32_t)x.real * y.imag + (int32_t)x.imag * y.real;
+return pack_complex((int16_t)real, (int16_t)imag);
+}
+static uint32_t
+custom_complex_add(uint32_t a, uint32_t b)
+{
+uint32_t res;
+asm volatile(".insn r 0x2b, 6, 6, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+return res;
+}
+static uint32_t
+custom_complex_mul(uint32_t a, uint32_t b)
+{
+uint32_t res;
+asm volatile(".insn r 0x2b, 6, 7, %0, %1, %2"
+ : "=r"(res)
+ : "r"(a), "r"(b));
+return res;
+}
+static uint32_t
+complex_add(uint32_t a, uint32_t b, int use_custom)
+{
+return use_custom ? custom_complex_add(a, b)
+ : software_complex_add(a, b);
+}
+static uint32_t
+complex_mul(uint32_t a, uint32_t b, int use_custom)
+{
+编译：
+运⾏软件版本：
+{
+return use_custom ? custom_complex_mul(a, b)
+ : software_complex_mul(a, b);
+}
+static void
+print_complex(const char *name, uint32_t value)
+{
+Complex16 x = unpack_complex(value);
+printf("%s = %d + %di (0x%08x)\n", name, x.real, x.imag, value);
+}
+int
+main(int argc, char **argv)
+{
+int use_custom = 0;
+if (argc >= 2 && strcmp(argv[1], "custom") == 0) {
+use_custom = 1;
+ } else if (argc >= 2 && strcmp(argv[1], "software") == 0) {
+use_custom = 0;
+ } else {
+printf("usage: %s software|custom\n", argv[0]);
+return 1;
+ }
+uint32_t a = pack_complex(1, 2);
+uint32_t b = pack_complex(3, 4);
+uint32_t sum = complex_add(a, b, use_custom);
+uint32_t product = complex_mul(a, b, use_custom);
+print_complex("a", a);
+print_complex("b", b);
+print_complex("a + b", sum);
+print_complex("a * b", product);
+return 0;
+}
+riscv64-linux-gnu-gcc \
+-O2 -static -march=rv64gc -mabi=lp64d \
+ configs/complex_gemm_lab/complex_inst_test.c \
+-o configs/complex_gemm_lab/bin/complex_inst_test
+运⾏ custom 指令版本：
+你应当看到：
+这个⼩程序只⽤于确认指令功能，不⽤于性能分析。
+3. 实验⼆：Cache 结构和 GEMM order 对性能的影响
+实验⼆合并原来的 Cache 实验和 GEMM order 实验，分为三部分。
+3.1 mnk 下 A/B/C 的访存⽅式
+mnk 的循环是：
+C 语⾔的⼆维数组是 row-major：
+./build/RISCV/gem5.opt \
+-d configs/complex_gemm_lab/results_exp1_inst_software \
+ configs/complex_gemm_lab/riscv_minor_l1d.py \
+--binary configs/complex_gemm_lab/bin/complex_inst_test \
+--program-args 'software' \
+--l1d-size 32KiB \
+--l1d-assoc 4 \
+--cacheline-size 64
+./build/RISCV/gem5.opt \
+-d configs/complex_gemm_lab/results_exp1_inst_custom \
+ configs/complex_gemm_lab/riscv_minor_l1d.py \
+--binary configs/complex_gemm_lab/bin/complex_inst_test \
+--program-args 'custom' \
+--l1d-size 32KiB \
+--l1d-assoc 4 \
+--cacheline-size 64
+a = 1 + 2i
+b = 3 + 4i
+a + b = 4 + 6i
+a * b = -5 + 10i
+for (m)
+for (n)
+for (k)
+C[m][n] += A[m][k] * B[k][n];
+stride = N*4B stride = N*4B stride = N*4B
+A[m][0] A[m][1] A[m][2] A[m][3]
+B[0][n] B[1][n] B[2][n] B[3][n]
+C[m][n]
+反复累加
+在 mnk 中，内层变化的是 k ：
+因此：
+A 是连续访问。
+C 是同⼀个元素反复更新。
+B 是跨⾏访问，步⻓为 N*4B 。
+但是 B 仍然有复⽤机会。对相邻的 n 和 n+1 ， B[k][n] 与 B[k][n+1] 在内存中相邻，通常落在
+同⼀个 64B cache line 中。如果 Cache 能把⼀组 B[k][n] 的 cache line 保留到下⼀个 n ，就能复
+⽤ B。
+3.2 改变 Cache ⼤⼩
+实验配置：
+A[m][k+1] - A[m][k] = 4B
+B[k][n+1] - B[k][n] = 4B
+B[k+1][n] - B[k][n] = N * 4B
+固定 k 的⼀⾏ B:
+B[k][0] B[k][1] B[k][2] ... B[k][15] | B[k][16] ...
+<----------- ⼀个 64B cache line: 16 个 uint32_t ----------->
+mnk 在 n=0 时访问 B[0][0], B[1][0], ..., B[K-1][0]
+mnk 在 n=1 时访问 B[0][1], B[1][1], ..., B[K-1][1]
+如果 n=0 时取进来的各⾏ B cache line 没被替换，
+n=1 到 n=15 都可以复⽤这些 line。
+L1D size set count simTicks DCache miss rate replacements
+1KiB 4 34.335B 49.55% 523,498
+2KiB 8 34.309B 49.53% 523,242
+4KiB 16 34.301B 49.51% 523,074
+8KiB 32 13.339B 15.27% 149,179
+16KiB 64 7.596B 3.53% 35,401
+32KiB 128 7.598B 3.53% 35,145
+64KiB 256 7.598B 3.53% 34,610
+128KiB 512 6.092B 1.19% 7,998
+256KiB 1024 5.624B 0.54% 0
+⾜够⼤的 Cache: 8KiB 以后
+B line 留在 DCache 中 n=0 取⼊ B[0..31][0] 的 line n=1 到 n=15 复⽤同⼀批 line miss rate 和 tick 下降
+⼩ Cache: 1-4KiB
+Cache 容量/set 不⾜ n=0 取⼊ B[0..31][0] 的 line 进⼊ n=1 前⼤量 B line 被替换 B[k][1] 再次 miss
+完成实验后，你可以⽤下⾯的参考结果检查趋势是否⼀致。不同机器、gem5 版本或编译参数可能导
+致绝对数值略有差异，但拐点和趋势应当接近：
+解释顺序：
+1. N=960 时， B[k+1][n] - B[k][n] = 3840B = 60 条 cache line。
+2. 每个固定 n 会访问 32 个不同 k ，也就是 32 条 B 相关 cache line。
+3. 相邻 n 可以复⽤这些 B line，因为⼀个 64B line 有 16 个 uint32_t 。
+4. 1KiB 到 4KiB 时，容量和 set 分布都不⾜，B line 很难保留到下⼀个 n ，miss rate 接近 50%。
+5. 到 8KiB 后，B 的跨 n 复⽤开始成⽴，miss rate 从约 50% 降到 15%，tick 明显下降。
+6. 16KiB 后 miss rate 继续下降，但 16KiB 到 64KiB 的收益很⼩，说明主要局部性已经被捕获。
+7. 128KiB 和 256KiB 还能继续减少替换，但收益远⼩于 4KiB 到 16KiB 的拐点变化。
+下⾯的图说明为什么 Cache 容量变⼤后能复⽤ B 的 cache line：
+shape = M=16,N=960,K=32
+order = mnk
+kernel = custom
+line size = 64B
+assoc = 4
+L1D size = 1/2/4/8/16/32/64/128/256 KiB
+assoc set count simTicks DCache miss rate replacements
+1 128 10.114B 9.60% 87,372
+2 64 10.986B 11.19% 104,722
+4 32 13.339B 15.27% 149,179
+8 16 17.821B 22.91% 232,590
+16 8 25.233B 35.38% 368,682
+32 4 33.088B 48.47% 511,642
+set
+count
+set 增
+量
+B 的 32 个 k 主要落到多少个
+set 现象
+128 60 32 个左右 分布较散
+64 60 16 个左右 每个热 set 压⼒增加
+32 28 8 个左右 4-way 刚好很紧
+16 12 4 个左右 热 set 明显拥挤
+3.3 固定 Cache ⼤⼩，改变 set 数
+实验配置：
+参考结果：
+你需要重点思考：为什么 way 变多了，性能反⽽变差？
+关键公式：
+shape = M=16,N=960,K=32
+order = mnk
+kernel = custom
+L1D size = 8KiB
+line size = 64B
+assoc = 1/2/4/8/16/32
+set_count = 8KiB / (64B * assoc)
+set_index = (address / line_size) % set_count
+B 的 k ⽅向 stride = 960 * 4B = 3840B = 60 cache lines
+相邻 k 的 set_index 增量 = 60 % set_count
+8 4 2 个左右 ⼤量冲突
+4 0 1 个 ⼏乎所有 B line 打到同⼀个
+set
+order 内层
+循环 优点 可能适合的 shape
+mnk k
+C 单点累加，A 连续；当 N 很⼩时 B 的 k
+⽅向 stride 也很短 N 很⼩， K 较⼤
+mkn n B 和 C 都连续扫描，A[m][k] 在内层复⽤ N 很⼤，row-major B 未
+转置
+kmn n 同⼀⾏ B 可跨多个 m 复⽤，B/C 连续扫描 M 较⼤， K 较⼩，B ⾏能
+留在 Cache
+shape 名称 M N K 设计⽬的
+mnk_friendly 64 4 512 N 很⼩，B 的 k ⽅向 stride 很短
+mkn_friendly 32 1024 32 N 很⼤，连续扫描 B/C 重要
+kmn_friendly 128 16 8 M 较⼤，K 较⼩，B ⾏有跨 m 复⽤机会
+结论：固定容量时，相联度不是越⾼越好。相联度增加会减少 set 数，⽽特定 stride 访问可能把⼤量
+cache line 映射到少数 set。way 增加只是在这些少数 set 内扩容，⽆法弥补 set 分布坍缩带来的冲
+突。
+3.4 三种 order 在三种 shape 下的适⽤边界
+三种 order 的理论倾向：
+理论分析只看主要访存⽅向，实际结果还会受到编译器寄存器分配、指令数、DCache set 冲突、C 
+更新⽅式等因素影响。因此实验结果可能和“最初预测”不完全⼀致，你需要在报告⾥解释这种差异。
+实验点：
+每个 shape 都跑 mnk 、 mkn 、 kmn ，共 9 个点。
+参考结果：
+shape order simTicks DCache miss rate relative
+mnk_friendly mnk 4.120B 15.38% 1.51x
+mnk_friendly mkn 2.723B 3.19% 1.00x
+mnk_friendly kmn 4.085B 8.24% 1.50x
+mkn_friendly mnk 70.771B 49.13% 4.76x
+mkn_friendly mkn 14.853B 2.58% 1.00x
+mkn_friendly kmn 15.129B 2.58% 1.02x
+kmn_friendly mnk 0.246B 1.68% 1.00x
+kmn_friendly mkn 0.250B 1.26% 1.02x
+kmn_friendly kmn 0.339B 3.61% 1.38x
+3.5 实验⼆操作步骤
+实验⼆开始使⽤ gemm_complex.cpp 。先编译 GEMM benchmark：
+这⾥保留⽂件名 gemm_complex.cpp ，但源码按 C ⻛格编写，所以编译命令中使⽤ -x c 明确要求
+riscv64-linux-gnu-gcc 按 C 源码处理该⽂件。
+编译后先运⾏⼀个⼩规模测试，确认程序可以根据参数选择模式：
+你应该能在终端输出中看到类似内容：
+mkdir -p configs/complex_gemm_lab/bin
+riscv64-linux-gnu-gcc \
+-O2 -x c -std=gnu11 -static \
+-march=rv64gc -mabi=lp64d \
+ configs/complex_gemm_lab/gemm_complex.cpp \
+-o configs/complex_gemm_lab/bin/gemm_complex
+./build/RISCV/gem5.opt \
+-d configs/complex_gemm_lab/results_smoke_gemm \
+ configs/complex_gemm_lab/riscv_minor_l1d.py \
+--binary configs/complex_gemm_lab/bin/gemm_complex \
+--program-args '--m 4 --n 4 --k 4 --order mkn --kernel custom' \
+--l1d-size 8KiB \
+--l1d-assoc 4 \
+--cacheline-size 64
+3.5.1 Cache size 实验
+固定：
+逐条运⾏下⾯ 9 个点：
+start simulation.
+mode: kernel=custom order=mkn M=4 N=4 K=4 tile_n=16
+M=16, N=960, K=32
+order=mnk
+kernel=custom
+assoc=4
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_1KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 1KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_2KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 2KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_4KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 4KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_8KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_16KiB 
+提取结果：
+3.5.2 固定容量、改变 set 数
+固定：
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_16KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 16KiB --l1d-assoc 4 --cacheline￾size 64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_32KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 32KiB --l1d-assoc 4 --cacheline￾size 64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_64KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 64KiB --l1d-assoc 4 --cacheline￾size 64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_128KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 128KiB --l1d-assoc 4 --cacheline￾size 64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_size_256KiB 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 256KiB --l1d-assoc 4 --cacheline￾size 64
+python3 configs/complex_gemm_lab/extract_stats.py \
+ configs/complex_gemm_lab/results_exp2_size_1KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_2KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_4KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_8KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_16KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_32KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_64KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_128KiB/stats.txt \
+ configs/complex_gemm_lab/results_exp2_size_256KiB/stats.txt
+M=16, N=960, K=32
+M=16, N=960, K=32
+order=mnk
+kernel=custom
+L1D=8KiB
+逐条运⾏下⾯ 6 个点：
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_1 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 1 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_2 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 2 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_4 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+提取结果：
+3.5.3 三种 order、三种 shape
+逐条运⾏下⾯ 9 个点：
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_8 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 8 --cacheline-size
+64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_16 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 16 --cacheline￾size 64
+./build/RISCV/gem5.opt -d configs/complex_gemm_lab/results_exp2_assoc_32 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 16 --n 960 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 32 --cacheline￾size 64
+python3 configs/complex_gemm_lab/extract_stats.py \
+ configs/complex_gemm_lab/results_exp2_assoc_1/stats.txt \
+ configs/complex_gemm_lab/results_exp2_assoc_2/stats.txt \
+ configs/complex_gemm_lab/results_exp2_assoc_4/stats.txt \
+ configs/complex_gemm_lab/results_exp2_assoc_8/stats.txt \
+ configs/complex_gemm_lab/results_exp2_assoc_16/stats.txt \
+ configs/complex_gemm_lab/results_exp2_assoc_32/stats.txt
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mnk_friendly_mnk 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 64 --n 4 --k 512 
+--order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mnk_friendly_mkn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 64 --n 4 --k 512 
+--order mkn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mnk_friendly_kmn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 64 --n 4 --k 512 
+--order kmn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mkn_friendly_mnk 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 32 --n 1024 --k 
+32 --order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mkn_friendly_mkn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 32 --n 1024 --k 
+32 --order mkn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_mkn_friendly_kmn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 32 --n 1024 --k 
+32 --order kmn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size
+64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_kmn_friendly_mnk 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 128 --n 16 --k 8 
+--order mnk --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_kmn_friendly_mkn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 128 --n 16 --k 8 
+--order mkn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+./build/RISCV/gem5.opt -d
+configs/complex_gemm_lab/results_exp2_kmn_friendly_kmn 
+configs/complex_gemm_lab/riscv_minor_l1d.py --binary
+configs/complex_gemm_lab/bin/gemm_complex --program-args '--m 128 --n 16 --k 8 
+--order kmn --kernel custom' --l1d-size 8KiB --l1d-assoc 4 --cacheline-size 64
+提取结果：
+python3 configs/complex_gemm_lab/extract_stats.py \
+ configs/complex_gemm_lab/results_exp2_mnk_friendly_mnk/stats.txt \
+ configs/complex_gemm_lab/results_exp2_mnk_friendly_mkn/stats.txt \
+实验⼆报告中⾄少回答：
+1. Cache size 实验中，性能拐点出现在哪个容量附近。
+2. 128KiB、256KiB 是否仍有明显收益，为什么。
+3. 固定 8KiB 时，为什么 assoc 增⼤、set 数减少后性能可能变差。
+4. 三种 shape 中哪个 order 最快，是否符合你的理论分析。
+4. 实验三：AI 处理器 Roofline 与推理性能模型
+这⼀节先⽤ Ascend 910B4 的公开量级参数理解 AI 处理器中 GEMM 的算⼒、带宽和 tile 尺⼨如何配
+平；然后说明为什么本实验不在 gem5 中构建 GPU/NPU 仿真器，⽽是⽤⼀个简化公式观察 Prefill 
+和 Decode 的性能差异。
+ configs/complex_gemm_lab/results_exp2_mnk_friendly_mkn/stats.txt \
+ configs/complex_gemm_lab/results_exp2_mnk_friendly_kmn/stats.txt \
+ configs/complex_gemm_lab/results_exp2_mkn_friendly_mnk/stats.txt \
+ configs/complex_gemm_lab/results_exp2_mkn_friendly_mkn/stats.txt \
+ configs/complex_gemm_lab/results_exp2_mkn_friendly_kmn/stats.txt \
+ configs/complex_gemm_lab/results_exp2_kmn_friendly_mnk/stats.txt \
+ configs/complex_gemm_lab/results_exp2_kmn_friendly_mkn/stats.txt \
+ configs/complex_gemm_lab/results_exp2_kmn_friendly_kmn/stats.txt
+符号 含义
+处理器最⼤计算吞吐
+数据从存储层级送到计算单元的带宽
+算⼦执⾏需要搬运的数据量
+算⼦执⾏的浮点运算量
+每搬运 1 Byte 数据能做多少 FLOPs
+状态 条件 现象
+memory bound 数据送得不够快，计算单元等数据
+compute bound 数据带宽⾜够，瓶颈转到计算阵列
+4.1 Roofline 的定义
+Roofline 模型⽤两个硬件上限解释⼀个算⼦的性能：计算峰值和访存带宽上限。
+合在⼀起：
+其中 arithmetic intensity 表示每搬运 1 Byte 数据能做多少浮点运算：
+算⼦有两种典型状态：
+分界点是：
+如果算⼦的 arithmetic intensity 低于这个值，它通常是 memory bound；如果⾼于这个值，它才有
+机会接近 compute peak。
+4.2 Ascend 910B4 的数据通路
+以 Ascend 910B4 为例。这⾥使⽤总计 20 个 AI Core 的整体参数：
+项⽬ 数值
+AI Core 数量 20
+HBM 带宽 1.58 TB/s
+L2 Buffer / Cache 容量 92 MB
+L2 到 L1 搬运带宽 4.07 TB/s
+Cube FP16 峰值算⼒ 364 TFLOPS
+4.07 TB/s
+HBM
+1.58 TB/s
+L2 Buffer / Cache
+92 MB
+L1 Buffer / 搬运通路
+Cube Matrix Unit
+FP16 364 TFLOPS
+20 AI Core total L0C / Output Buffer
+结果累加与写回
+这⼀节只保留和 Roofline 推导相关的主数据通路：
+真实硬件中还会有 L0A、L0B、double buffer、DMA 队列和更多流⽔细节。这⾥先把它们折叠进 L1 
+到 Cube 的数据供给路径中，只保留三个关键量：⽚上 L2 容量、L2 到 L1 的带宽、Cube 的计算峰
+值。
+4.3 简化后的 L2 到 Cube 模型
+BW = 4.07 TB/s
+HBM
+1.58 TB/s
+L2 Cache
+92 MB
+L1 Buffer
+Cube
+364 TFLOPS
+为了推导 tile 尺⼨与算⼒/带宽配平，先看⼀个简化模型：数据从 HBM 进⼊ L2，当前讨论假设 tile 
+数据已经可以从 L2 供给到 L1，再进⼊ Cube 计算。
+考虑 GEMM：
+设 M ⽅向 tile ⼤⼩为 ，N ⽅向 tile ⼤⼩为 ，K ⽅向 tile ⼤⼩为 ，数据类型为
+FP16/BF16，每个元素 2 Bytes。
+在⼀个理想 blocking 的视⻆下，A 矩阵会随着 N ⽅向 tile 被重复读取，B 矩阵会随着 M ⽅向 tile 被
+重复读取。因此，L2 到 L1 的总访存量可近似写成：
+GEMM 的总计算量是：
+计算时间为：
+访存时间为：
+希望计算时间和访存时间接近：
+当 、 都远⼤于 tile 尺⼨，且整除关系较好时，有：
+因此：
+对应的 arithmetic intensity 为：
+这个公式给出⼀个关键结论： 和 越⼤，⼀次放在⽚上的数据越多，A/B 数据复⽤越充分，总
+访存量越少，arithmetic intensity 越⾼。因此，如果带宽不⾜，可以通过增加⽚上 SRAM/Cache 容
+量来⽀持更⼤的 tile，从⽽缓解访存瓶颈。
+不直接出现在上⾯的总访存近似式中，但它会影响单次搬运和计算的粒度，也会影响⽚上 buffer 
+是否能容纳 A/B/C 的局部 tile。
+4.4 代⼊ Ascend 910B4 参数
+Ascend 910B4 的⽚上供数路径使⽤：
+硬件平衡点为：
+硬件平衡点为：
+代⼊ tile 尺⼨：
+根据上⾯的近似式，tile 对应的 arithmetic intensity 为：
+这个值和硬件平衡点 很接近。
+也可以⽤单个 tile 的 A/B 输⼊数据做⼀次直观计算。A tile 和 B tile 的输⼊数据量为：
+单个 tile 的计算量为：
+计算时间：
+访存时间：
+两者⾮常接近：
+所以，在这个简化模型下， 与 Ascend 910B4 的
+⽚上带宽和 Cube 算⼒基本配平。
+4.5 为什么本实验不在 gem5 中仿真 GPU/NPU
+上⾯的分析依赖 AI Core 的 Cube、L1/L2 Buffer、DMA、double buffer、tile 调度等结构。gem5 
+可以建模 CPU 很⽅便，但要在本课程实验中搭建⼀个可信的 GPU/NPU GEMM 仿真器，⼯作量会远
+超本实验⽬标。
+因此，实验三不要求你在 gem5 中实现 Ascend 或 GPU 的执⾏模型。我们改⽤⼀个⾮常简单的解析
+模型，观察⼤模型推理中同⼀个 GEMM 在不同 token 数下为什么会从访存密集逐渐转向计算密集。
+4.6 Prefill 和 Decode
+阶段 M 的含义 典型特点
+Decode 当前只⽣成 1 个 token， 权重矩阵很⼤，但只服务⼀个 token，权重复⽤
+差，容易访存密集
+Prefill ⼀次处理很多 prompt
+token， 很⼤
+同⼀份权重服务很多 token，权重复⽤好，容易
+计算密集
+4.6 Prefill 和 Decode
+⼤模型推理通常分为两个阶段：
+仍然以 Llama3-8B FFN 中的 Gate/Up GEMM 为例：
+其中：
+这⾥ 是 Gate 和 Up 两个 projection 合并后的宽度。
+使⽤⼀个简化性能公式：
+这⾥把 简化为权重和输出激活两部分：
+其中 是权重矩阵， 是输出激活。这个模型故意忽略输⼊激活、算⼦融
+合、流⽔重叠等因素，只⽤于观察 Prefill 和 Decode 的主要差异。
+当 很⼤，也就是 tokens 很多时，同⼀份权重被很多 token 复⽤。如果把 、 、 看作同阶
+规模，计算量是 ，⽽数据量主要是矩阵本身的 ，因此计算量增⻓更快，算⼦更容易
+计算密集。
+当 很⼩，特别是 Decode 的 时，计算量很⼩，但权重数据量 不会因为
+⼩⽽变⼩。此时主要时间花在读取权重上，算⼦更容易访存密集。
+4.7 代⼊ Llama3-8B Gate/Up GEMM
+使⽤ Ascend 910B4 的整体参数做⼀个数量级估算：
+Decode: 
+计算量：
+计算时间：
+数据量：
+访存时间：
+此时访存时间远⼤于计算时间，所以 Decode 的 Gate/Up GEMM 是典型 memory bound。
+Prefill: 
+计算量：
+计算时间：
+数据量：
+访存时间：
+此时计算时间⼤于访存时间，所以 Prefill 的 Gate/Up GEMM 更接近 compute bound。注意这⾥不
+是说 Prefill 没有访存开销，⽽是说同⼀份权重被 1024 个 token 复⽤后，计算量增⻓得更快，计算成
+为主要瓶颈。
+4.8 编写简化 Roofline 脚本
+下⾯写⼀个 Python 脚本。它固定 Llama3-8B Gate/Up GEMM 的 和 ，遍历 ，计算每个点的
+arithmetic intensity、计算时间、访存时间和总时间，并画出 roofline 图。
+参数 值 含义
+K 4096 Llama3-8B hidden size
+N 28672 Gate/Up projection 输出维度
+ELEMENT_BYTES 2 FP16/BF16 每个元素 2 bytes
+FLOPS 364e12 Ascend 910B4 FP16 总算⼒
+BW_MEM 1.58e12 Ascend 910B4 HBM 总带宽
+M_VALUES 1,2,4,8,16,32,64,128,256,512,1024,2048 需要遍历的 token 数
+arithmetic intensity、计算时间、访存时间和总时间，并画出 roofline 图。
+新建⽂件：
+脚本中需要固定如下参数：
+你需要⾃⼰补全完整脚本，包括：
+遍历 M_VALUES 。
+调⽤ calc_row(m) 。
+将结果打印成表格或写⼊ CSV。
+根据 arithmetic_intensity 和 achieved_tflops 画 roofline 图。
+本⽂档只给出核⼼计算函数：
+touch configs/complex_gemm_lab/roofline_gateup.py
+def calc_row(m):
+flops = 2 * m * N * K
+data_volume = ELEMENT_BYTES * N * K + ELEMENT_BYTES * m * N
+compute_time = flops / FLOPS
+access_time = data_volume / BW_MEM
+kernel_time = compute_time + access_time
+arithmetic_intensity = flops / data_volume
+achieved_tflops = flops / kernel_time / 1e12
+roofline_tflops = min(FLOPS, arithmetic_intensity * BW_MEM) / 1e12
+if m == 1:
+stage = "Decode"
+elif m >= 512:
+stage = "Prefill"
+else:
+stage = "Middle"
+return {
+"M": m,
+运⾏：
+你需要观察：随着 从 1 增⼤到 1024，权重数据量 基本不变，但计算量
+线性增⻓，arithmetic intensity 上升，算⼦从 Decode 的 memory bound 逐渐
+⾛向 Prefill 的 compute bound。
+5. 实验报告要求
+最终实验报告需要回答：
+1. 为什么 custom 和 software 的单次复数加法、乘法结果必须⼀致。
+2. 实验⼀打印出的复数加法和乘法结果是否符合 (1+2i)+(3+4i)=4+6i 、 (1+2i)*
+(3+4i)=-5+10i 。
+3. 为什么 mnk 下 B 的跨⾏访问仍然有跨相邻 n 的 cache line 复⽤。
+4. 为什么 8KiB 附近会出现明显性能拐点。
+5. 为什么固定 Cache 容量时 set 数减少可能⽐ way 增加更致命。
+6. 为什么 mnk 、 mkn 、 kmn 对不同 shape 的适应性不同。
+7. Roofline 模型如何区分 memory bound 和 compute bound。
+8. 为什么 Decode 阶段 M=1 时权重访存时间远⼤于计算时间。
+9. 为什么 Prefill 阶段 M=1024 时同⼀份权重被⼤量 token 复⽤，算⼦更接近 compute bound。
+"M": m,
+"stage": stage,
+"flops": flops,
+"data_volume_bytes": data_volume,
+"arithmetic_intensity": arithmetic_intensity,
+"compute_time_us": compute_time * 1e6,
+"access_time_us": access_time * 1e6,
+"kernel_time_us": kernel_time * 1e6,
+"achieved_tflops": achieved_tflops,
+"roofline_tflops": roofline_tflops,
+"bound": "memory" if access_time > compute_time else "compute",
+ }
+python3 configs/complex_gemm_lab/roofline_gateup.py
